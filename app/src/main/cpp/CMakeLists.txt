@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.10)
+project(dts C)
+add_library(dts SHARED dts_core.c libdca/bitstream.c libdca/downmix.c libdca/parse.c)
+target_include_directories(dts PRIVATE libdca)
+target_compile_definitions(dts PRIVATE HAVE_CONFIG_H)
+target_compile_options(dts PRIVATE -O2 -w)
+target_link_libraries(dts m)

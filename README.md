@@ -76,3 +76,6 @@ gradle assembleDebug
 
 ## 0.6.0
 - 支持 DST 压缩的 SACD ISO（解压为原始 DSD）。DstDecoder.kt 移植自 FFmpeg，按 LGPL 2.1+ 授权。
+
+## 0.13.0
+- 支持 DTS-WAV / DTS：用 libdca 解码并混成立体声。libdca 按 GPL v2+ 授权（见 app/src/main/cpp/libdca/COPYING）。

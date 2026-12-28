@@ -49,6 +49,49 @@ class MainActivity : Activity() {
     private val playlist = mutableListOf<Pair<Uri, String>>()
     private var selectedCueTrack: CueTrack? = null
     private var sacdDisc: SacdDisc? = null
+    private lateinit var nowView: NowPlayingView
+    private lateinit var artistText: TextView
+    private val localTicker = object : Runnable {
+        override fun run() {
+            // 计时间隔异常说明系统在后台冻结了本应用
+            val now = android.os.SystemClock.elapsedRealtime()
+            val gap = (now - lastTick) / 1000
+            if (wasActive && gap >= 10 && !isFinishing) android.app.AlertDialog.Builder(this@MainActivity)
+                .setMessage("系统在后台暂停了本应用约 $gap 秒，期间无法自动切歌。请在手机设置里允许 HiFi Music 后台运行。")
+                .setPositiveButton("知道了", null).show()
+            lastTick = now
+            dsd?.let { if (::nowView.isInitialized) nowView.update(it.isPlaying, it.positionMs / 1000, it.durationMs / 1000) }
+            val p = player
+            if (p != null && ::nowView.isInitialized) try {
+                val cue = selectedCueTrack?.takeIf { cueTracks.isNotEmpty() }
+                if (p.isPlaying) {
+                    val start = cue?.let { it.startFrame * 1000 / 75 } ?: 0L
+                    val next = cue?.let { c -> cueTracks.getOrNull(cueTracks.indexOfFirst { it.number == c.number } + 1) }
+                    val end = next?.let { it.startFrame * 1000 / 75 } ?: p.duration.toLong()
+                    nowView.update(true, (p.currentPosition - start).coerceAtLeast(0) / 1000, (end - start).coerceAtLeast(0) / 1000)
+                } else if (nowView.isPlayingNow) nowView.update(false, p.currentPosition / 1000L, p.duration / 1000L)
+            } catch (_: IllegalStateException) { }
+            wasActive = ::nowView.isInitialized && nowView.isPlayingNow
+            ui.postDelayed(this, 500)
+        }
+    }
+    private var paused = false
+    private var askedBattery = false
+    private var lastTick = 0L
+    private var wasActive = false
+    private var dsd: DsdPlayer? = null
+    private lateinit var phoneCheck: android.widget.CheckBox
+    private var player: android.media.MediaPlayer? = null
+    private val ui = android.os.Handler(android.os.Looper.getMainLooper())
+    private val videoAudio = HashMap<Uri, Uri>()
+    private val sleepTask = Runnable { stopAll(); status("定时时间到，已停止播放") }
+    private val cueEndTask = object : Runnable {
+        var endMs = 0
+        override fun run() {
+            val p = player ?: return
+            if (p.isPlaying && p.currentPosition >= endMs) playNextAutomatically() else ui.postDelayed(this, 300)
+        }
+    }
     private lateinit var cueSpinner: Spinner
     private lateinit var volumeText: TextView
     private var httpServer: LocalAudioServer? = null
@@ -72,19 +115,98 @@ class MainActivity : Activity() {
     private fun buildUi() {
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(24, 30, 24, 24); setBackgroundColor(Color.rgb(10,12,16)) }
         fun label(s: String, size: Float, color: Int, bold: Boolean = false) = TextView(this).apply { text=s; textSize=size; setTextColor(color); if (bold) setTypeface(null, 1) }
-        root.addView(label("H I F I   M U S I C", 13f, Color.rgb(115,190,165), true))
-        root.addView(label("纯粹聆听", 30f, Color.WHITE, true).apply { setPadding(0,12,0,4) })
-        root.addView(label("LOSSLESS NETWORK PLAYER  ·  v0.7.1", 10f, Color.GRAY))
-        val line = TextView(this).apply { text="────────────────────────────"; setTextColor(Color.DKGRAY); setPadding(0,18,0,18) }; root.addView(line)
-        root.addView(label("当前曲目", 12f, Color.GRAY, true))
-        songText = label(selectedName, 19f, Color.WHITE, true).apply { setPadding(0,8,0,18) }; root.addView(songText)
-        root.addView(actionButton("选择音乐文件（可多选）、CUE 或 SACD ISO（手机 / OTG U盘）") { pickAudio() })
-        root.addView(label("CUE / ISO 曲目", 12f, Color.GRAY, true).apply { setPadding(0,18,0,8) })
+        root.addView(label("H I F I   M U S I C  v0.13.0", 12f, Color.rgb(115,190,165), true))
+        fun row(vararg views: android.view.View) = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            views.forEach { addView(it, LinearLayout.LayoutParams(0, -2, 1f)) }
+        }
+        deviceSpinner = Spinner(this).apply { setBackgroundColor(Color.rgb(30,34,40)) }
+        root.addView(LinearLayout(this).apply {
+            addView(actionButton("搜索音箱") { discover() })
+            addView(deviceSpinner, LinearLayout.LayoutParams(0, -1, 1f))
+        })
+        phoneCheck = android.widget.CheckBox(this).apply {
+            text = "在手机上播放（不推送音箱）"; setTextColor(Color.WHITE)
+            setOnCheckedChangeListener { _, _ -> paused = false; stopAll() }
+        }
+        root.addView(phoneCheck)
+        nowView = NowPlayingView(this)
+        root.addView(nowView, LinearLayout.LayoutParams(-1, -2))
+        songText = label(selectedName, 17f, Color.WHITE, true).apply { gravity = Gravity.CENTER; maxLines = 2 }
+        root.addView(songText, LinearLayout.LayoutParams(-1, -2))
+        artistText = label("", 13f, Color.GRAY).apply { gravity = Gravity.CENTER; maxLines = 1 }
+        root.addView(artistText, LinearLayout.LayoutParams(-1, -2))
+        val toggle = actionButton("▶") {
+            if (nowView.isPlayingNow) transport("Pause")
+            else if (paused) transport("Play")
+            else playToRenderer()
+        }
+        var dragging = false
+        var shown = 0L
+        val seekBar = android.widget.SeekBar(this)
+        nowView.onProgress = { position, duration ->
+            shown = position
+            if (!dragging && duration > 0) {
+                seekBar.max = duration.toInt()
+                seekBar.progress = position.toInt().coerceIn(0, seekBar.max)
+            }
+        }
+        seekBar.setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(bar: android.widget.SeekBar, value: Int, fromUser: Boolean) {
+                if (fromUser) status("跳转到 %d:%02d".format(value / 60, value % 60))
+            }
+            override fun onStartTrackingTouch(bar: android.widget.SeekBar) { dragging = true }
+            override fun onStopTrackingTouch(bar: android.widget.SeekBar) {
+                dragging = false
+                if (nowView.isPlayingNow || paused) seekBy(bar.progress - shown) else bar.progress = 0
+            }
+        })
+        root.addView(seekBar, LinearLayout.LayoutParams(-1, -2))
+        nowView.onPlayingChanged = { toggle.text = if (it) "Ⅱ" else "▶" }
+        root.addView(row(actionButton("⏮") { changeCueTrack(-1) }, toggle,
+            actionButton("■") { transport("Stop") }, actionButton("⏭") { changeCueTrack(1) }))
+        volumeText = label("", 13f, Color.GRAY)
+        volumeText.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun afterTextChanged(s: android.text.Editable?) {
+                android.widget.Toast.makeText(this@MainActivity, s.toString(), android.widget.Toast.LENGTH_SHORT).show()
+            }
+        })
+        root.addView(row(actionButton("选择文件") { pickAudio() }, actionButton("定时停止") { chooseSleepTimer() },
+            actionButton("更多") {
+                android.app.AlertDialog.Builder(this).setItems(arrayOf("快退 15 秒", "快进 15 秒", "检查音箱播放状态", "读取音箱音量")) { _, i ->
+                    when (i) { 0 -> seekBy(-15); 1 -> seekBy(15); 2 -> checkPlaybackState(); else -> readRendererVolume() }
+                }.show()
+            }))
         cueSpinner = Spinner(this).apply { setBackgroundColor(Color.rgb(30,34,40)) }
         cueSpinner.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, listOf("未选择 CUE 文件"))
         cueSpinner.onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
             override fun onNothingSelected(parent: android.widget.AdapterView<*>?) {}
             override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: android.view.View?, position: Int, id: Long) {
+                pickTrack(position)
+            }
+        }
+        val trackList = android.widget.ListView(this).apply {
+            setBackgroundColor(Color.rgb(30,34,40)); choiceMode = android.widget.ListView.CHOICE_MODE_SINGLE
+            setOnItemClickListener { _, _, position, _ -> pickTrack(position) }
+        }
+        root.addView(trackList, LinearLayout.LayoutParams(-1, 0, 1f))
+        root.viewTreeObserver.addOnGlobalLayoutListener {
+            val artist = if (cueTracks.isNotEmpty()) selectedCueTrack?.performer.orEmpty() else ""
+            if (artistText.text.toString() != artist) artistText.text = artist
+            if (trackList.adapter !== cueSpinner.adapter) trackList.adapter = cueSpinner.adapter as? android.widget.ListAdapter
+            val now = if (cueTracks.isNotEmpty()) cueTracks.indexOfFirst { it.number == selectedCueTrack?.number }
+                else playlist.indexOfFirst { it.first == selectedUri }
+            if (now >= 0 && trackList.checkedItemPosition != now) trackList.setItemChecked(now, true)
+        }
+        statusText = label("状态：请先搜索音箱并选择音乐文件。", 12f, Color.rgb(150,160,170)).apply { maxLines = 2 }
+        root.addView(statusText)
+        ui.post(localTicker)
+        setContentView(root)
+    }
+
+    private fun pickTrack(position: Int) {
                 val track = cueTracks.getOrNull(position)
                 if (track != null) {
                     if (track.number == selectedCueTrack?.number) return
@@ -96,34 +218,189 @@ class MainActivity : Activity() {
                 }
                 songText.text = selectedName
                 currentPositionSeconds = 0L
-                if (selected != null && selectedUri != null) playToRenderer()
+                if ((selected != null || phoneCheck.isChecked) && selectedUri != null) playToRenderer()
+    }
+
+    private fun isVideo(uri: Uri) = queryName(uri).substringAfterLast('.', "").lowercase() in listOf("mp4", "mkv", "m4v", "mov", "webm")
+
+    private fun stopAll() {
+        playRequest.incrementAndGet()
+        ui.removeCallbacks(cueEndTask)
+        player?.release(); player = null; dsd?.release(); dsd = null
+        val r = selected
+        if (r != null) io.execute { try { soap(r, "Stop", "<InstanceID>0</InstanceID>") } catch (_: Exception) {} }
+        deactivateMediaSession(); stopKeepAlive()
+    }
+
+    /** APE，或者内容实际是 DTS 的 WAV / DTS 文件。 */
+    private fun needsDecode(uri: Uri): Boolean {
+        val ext = queryName(uri).substringAfterLast('.', "").lowercase()
+        if (ext == "ape" || ext == "dts") return true
+        if (ext != "wav") return false
+        return try {
+            contentResolver.openInputStream(uri)!!.use { stream ->
+                val data = ByteArray(1024 * 1024)
+                var n = 0
+                while (n < data.size) { val r = stream.read(data, n, data.size - n); if (r < 0) break; n += r }
+                looksLikeDts(data, n)
+            }
+        } catch (_: Exception) { false }
+    }
+
+    private fun convertApe(source: Uri) {
+        val request = playRequest.incrementAndGet()
+        val isApe = queryName(source).endsWith(".ape", true)
+        val kind = if (isApe) "APE" else "DTS"
+        status("正在解码 $kind…")
+        io.execute {
+            val out = java.io.File(cacheDir, "ape_${source.toString().hashCode()}_$request.wav")
+            try {
+                // 只保留当前这首的缓存
+                cacheDir.listFiles()?.filter { it.name.startsWith("ape_") && it != out }?.forEach { it.delete() }
+                var shown = -10
+                if (!isApe) {
+                    val frames = contentResolver.openFileDescriptor(source, "r")!!.use { DtsNative.dtsToWav(it.fd, out.path) }
+                    if (frames <= 0) throw IOException("没有解出 DTS 音频")
+                } else openRandomReader(this, source) { reader ->
+                    val length = contentResolver.openFileDescriptor(source, "r")!!.use { it.statSize }
+                    out.outputStream().buffered().use { stream ->
+                        decodeApe(reader, length, stream) { percent ->
+                            if (request != playRequest.get()) throw IOException("已取消")
+                            if (percent >= shown + 5) { shown = percent; status("正在解码 APE… $percent%") }
+                        }
+                    }
+                }
+                runOnUiThread {
+                    if (request == playRequest.get()) {
+                        videoAudio.entries.removeAll { it.value.lastPathSegment?.startsWith("ape_") == true }
+                        videoAudio[source] = Uri.fromFile(out); playToRenderer()
+                    }
+                }
+            } catch (e: Throwable) {
+                out.delete()
+                if (request == playRequest.get()) status("$kind 解码失败：${e.message}")
             }
         }
-        root.addView(cueSpinner, LinearLayout.LayoutParams(-1, 52))
-        root.addView(label("播放设备", 12f, Color.GRAY, true).apply { setPadding(0,24,0,8) })
-        deviceSpinner = Spinner(this).apply { setBackgroundColor(Color.rgb(30,34,40)) }
-        root.addView(deviceSpinner, LinearLayout.LayoutParams(-1, 52))
-        root.addView(actionButton("搜索局域网中的 Naim / DLNA 音箱") { discover() }.apply { setPadding(0,8,0,8) })
-        root.addView(actionButton("▶   发送到音箱并播放") { playToRenderer() }.apply { setPadding(0,14,0,14) })
-        root.addView(actionButton("Ⅱ   暂停") { transport("Pause") })
-        root.addView(actionButton("▶   继续播放") { transport("Play") })
-        val seekRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER; weightSum = 2f }
-        seekRow.addView(actionButton("⏪  快退 15 秒") { seekBy(-15) }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        seekRow.addView(actionButton("⏩  快进 15 秒") { seekBy(15) }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        root.addView(seekRow)
-        val trackRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER; weightSum = 2f }
-        trackRow.addView(actionButton("⏮  上一首") { changeCueTrack(-1) }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        trackRow.addView(actionButton("⏭  下一首") { changeCueTrack(1) }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        root.addView(trackRow)
-        root.addView(actionButton("■   停止播放") { transport("Stop") })
-        root.addView(actionButton("检查音箱播放状态") { checkPlaybackState() })
-        volumeText = label("音箱音量：尚未读取", 14f, Color.rgb(190,205,195), true).apply { setPadding(0,18,0,4) }
-        root.addView(volumeText)
-        root.addView(actionButton("读取音箱音量") { readRendererVolume() })
-        statusText = label("状态：请先搜索音箱并选择音乐文件。", 13f, Color.rgb(150,160,170)).apply { setPadding(0,22,0,0) }
-        root.addView(statusText)
-        root.addView(label("提示：手机与音箱需要连接同一个局域网。", 11f, Color.GRAY).apply { setPadding(0,16,0,0) })
-        setContentView(ScrollView(this).apply { addView(root) })
+    }
+
+    private fun playDsd(uri: Uri) {
+        playRequest.incrementAndGet()
+        ui.removeCallbacks(cueEndTask)
+        player?.release(); player = null; dsd?.release(); dsd = null
+        deactivateMediaSession(); startKeepAlive()
+        try {
+            val disc = sacdDisc
+            val groups: Long
+            var rate = 2822400
+            val feed: (Long, java.io.OutputStream) -> Unit
+            if (disc != null) {
+                val number = selectedCueTrack?.number
+                val stream = DsfStream(disc, disc.tracks.first { it.number == number })
+                groups = (stream.size - 92) / 8192
+                feed = { g, out -> openRandomReader(this, uri) { stream.write(it, 92 + g * 8192, stream.size - 1, out) } }
+            } else {
+                val head = ByteArray(92)
+                openRandomReader(this, uri) { it.read(0, head, 92) }
+                val h = java.nio.ByteBuffer.wrap(head).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                rate = h.getInt(56)
+                val samples = h.getLong(64)
+                if (String(head, 0, 4) != "DSD " || h.getInt(52) != 2 || h.getInt(60) != 1 || h.getInt(72) != 4096 || rate !in listOf(2822400, 5644800))
+                    throw IOException("仅支持双声道 DSD64 / DSD128 的 DSF")
+                groups = (samples / 8 + 4095) / 4096
+                feed = { g, out -> openRandomReader(this, uri) { reader ->
+                    val block = ByteArray(8192)
+                    for (i in g until groups) { reader.read(92 + i * 8192, block, 8192); out.write(block) }
+                } }
+            }
+            lateinit var created: DsdPlayer
+            created = DsdPlayer(groups, rate, feed,
+                { runOnUiThread { if (dsd === created) playNextAutomatically() } },
+                { status("播放失败：$it") })
+            dsd = created
+            status("正在手机上播放（DSD 转 PCM 88.2kHz）")
+        } catch (e: Exception) { status("播放失败：${e.message}") }
+    }
+
+    private fun playLocal() {
+        val picked = selectedUri ?: run { status("请先选择音乐文件"); return }
+        val uri = videoAudio[picked] ?: picked
+        val ext = queryName(uri).substringAfterLast('.', "").lowercase()
+        if (sacdDisc != null || ext == "dsf") { playDsd(uri); return }
+        if (ext == "iso") { status("播放失败：ISO 尚未解析成功"); return }
+        playRequest.incrementAndGet()
+        ui.removeCallbacks(cueEndTask)
+        player?.release(); player = null; dsd?.release(); dsd = null
+        deactivateMediaSession()
+        startKeepAlive()
+        val cue = selectedCueTrack?.takeIf { cueTracks.isNotEmpty() }
+        val next = cue?.let { c -> cueTracks.getOrNull(cueTracks.indexOfFirst { it.number == c.number } + 1) }
+        val p = android.media.MediaPlayer()
+        player = p
+        try {
+            p.setWakeMode(applicationContext, android.os.PowerManager.PARTIAL_WAKE_LOCK)
+            p.setDataSource(this, uri)
+            p.setOnPreparedListener {
+                if (cue != null) it.seekTo((cue.startFrame * 1000 / 75).toInt())
+                it.start(); status("正在手机上播放")
+                if (next != null) { cueEndTask.endMs = (next.startFrame * 1000 / 75).toInt(); ui.postDelayed(cueEndTask, 1000) }
+            }
+            p.setOnCompletionListener { playNextAutomatically() }
+            p.setOnErrorListener { _, what, extra -> status("播放失败：手机无法解码（$what/$extra）"); true }
+            p.prepareAsync()
+        } catch (e: Exception) { status("播放失败：${e.message}") }
+    }
+
+    /** 不重新编码，把视频里的 AAC 或 MP3 音轨拷贝到缓存文件后推送。 */
+    private fun extractThenPush(source: Uri) {
+        status("正在提取视频音轨…")
+        val request = playRequest.incrementAndGet()
+        io.execute {
+            val extractor = android.media.MediaExtractor()
+            try {
+                extractor.setDataSource(this, source, null)
+                val track = (0 until extractor.trackCount).firstOrNull {
+                    extractor.getTrackFormat(it).getString(android.media.MediaFormat.KEY_MIME)?.startsWith("audio/") == true
+                } ?: throw IOException("视频里没有音轨")
+                val format = extractor.getTrackFormat(track)
+                val mime = format.getString(android.media.MediaFormat.KEY_MIME)
+                if (mime != "audio/mp4a-latm" && mime != "audio/mpeg") throw IOException("暂只支持 AAC / MP3 音轨，当前为 $mime")
+                extractor.selectTrack(track)
+                val out = java.io.File(cacheDir, "video_${source.hashCode()}." + if (mime == "audio/mpeg") "mp3" else "m4a")
+                val buffer = java.nio.ByteBuffer.allocate(1 shl 20)
+                if (mime == "audio/mpeg") {
+                    java.io.FileOutputStream(out).use { stream ->
+                        while (true) {
+                            val n = extractor.readSampleData(buffer, 0); if (n < 0) break
+                            stream.write(buffer.array(), 0, n); extractor.advance()
+                        }
+                    }
+                } else {
+                    val muxer = android.media.MediaMuxer(out.path, android.media.MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+                    try {
+                        val target = muxer.addTrack(format); muxer.start()
+                        val info = android.media.MediaCodec.BufferInfo()
+                        while (true) {
+                            val n = extractor.readSampleData(buffer, 0); if (n < 0) break
+                            info.set(0, n, extractor.sampleTime, android.media.MediaCodec.BUFFER_FLAG_KEY_FRAME)
+                            muxer.writeSampleData(target, buffer, info); extractor.advance()
+                        }
+                        muxer.stop()
+                    } finally { muxer.release() }
+                }
+                runOnUiThread { videoAudio[source] = Uri.fromFile(out); if (request == playRequest.get()) playToRenderer() }
+            } catch (e: Exception) { status("提取音轨失败：${e.message}") }
+            finally { extractor.release() }
+        }
+    }
+
+    private fun chooseSleepTimer() {
+        val minutes = intArrayOf(0, 15, 30, 45, 60, 90)
+        val names = minutes.map { if (it == 0) "关闭定时" else "$it 分钟后停止" }.toTypedArray()
+        android.app.AlertDialog.Builder(this).setItems(names) { _, i ->
+            ui.removeCallbacks(sleepTask)
+            if (minutes[i] > 0) ui.postDelayed(sleepTask, minutes[i] * 60_000L)
+            status("定时：${names[i]}")
+        }.show()
     }
 
     private fun actionButton(text: String, click: () -> Unit) = Button(this).apply {
@@ -158,7 +435,7 @@ class MainActivity : Activity() {
             val picked = (0 until items.itemCount).map { items.getItemAt(it).uri }.map { it to queryName(it) }
             val cue = picked.firstOrNull { it.second.endsWith(".cue", true) }
             if (cue != null) {
-                val waves = picked.filter { it.second.endsWith(".wav", true) }
+                val waves = picked.filter { it.second.endsWith(".wav", true) || it.second.endsWith(".ape", true) }
                 val audio = waves.firstOrNull { it.second.substringBeforeLast('.').equals(cue.second.substringBeforeLast('.'), true) } ?: waves.firstOrNull()
                 loadCue(cue.first, audio)
                 return
@@ -221,7 +498,7 @@ class MainActivity : Activity() {
                     if (audio != null) status("已读取 ${cueTracks.size} 首曲目，并关联 ${audio.second}")
                     else {
                         status("已读取 ${cueTracks.size} 首曲目。请选择对应的整轨 WAV 文件。")
-                        val pick = Intent(Intent.ACTION_OPEN_DOCUMENT).apply { addCategory(Intent.CATEGORY_OPENABLE); type = "audio/*" }
+                        val pick = Intent(Intent.ACTION_OPEN_DOCUMENT).apply { addCategory(Intent.CATEGORY_OPENABLE); type = "*/*" }
                         startActivityForResult(pick, 102)
                     }
                 }
@@ -358,6 +635,7 @@ class MainActivity : Activity() {
     }
 
     private fun queryName(uri: Uri): String {
+        if (uri.scheme == "file") return uri.lastPathSegment ?: "audio"
         var name = uri.lastPathSegment ?: "音频文件"
         contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { if (it.moveToFirst()) name = it.getString(0) ?: name }
         return name
@@ -422,7 +700,13 @@ class MainActivity : Activity() {
     }
 
     private fun playToRenderer() {
-        val r = selected; val uri = selectedUri
+        paused = false
+        val ape = selectedUri
+        if (ape != null && videoAudio[ape] == null && needsDecode(ape)) { convertApe(ape); return }
+        if (phoneCheck.isChecked) { playLocal(); return }
+        val source = selectedUri
+        if (source != null && isVideo(source) && videoAudio[source] == null) { extractThenPush(source); return }
+        val r = selected; val uri = source?.let { videoAudio[it] ?: it }
         if (r == null) { status("请先搜索并选择 DLNA 音箱"); return }
         if (uri == null) { status("请先选择音乐文件"); return }
         val disc = sacdDisc
@@ -479,6 +763,7 @@ class MainActivity : Activity() {
         var playedMillis = 0L
         var last = android.os.SystemClock.elapsedRealtime()
         var wasPlaying = false
+        var longestGap = 0L
         var idleCount = 0
         var stuckCount = 0
         fun seconds(response: String, name: String): Long {
@@ -500,8 +785,16 @@ class MainActivity : Activity() {
                 if (state == "PLAYING") {
                     wasPlaying = true; idleCount = 0; playedMillis += elapsed
                     stuckCount = if (current > 0 && current == position) stuckCount + 1 else 0
-                    if (current > 0) position = current
-                } else idleCount++
+                    if (current > 0) { position = current; playedMillis = current * 1000 }
+                } else {
+                    idleCount++
+                    // 查询中断期间音箱仍在播放，把这段时间算进进度
+                    if (wasPlaying && state != "PAUSED_PLAYBACK" && elapsed > 5000) position += elapsed / 1000
+                }
+                longestGap = maxOf(longestGap, elapsed / 1000)
+                val shownPosition = if (current > 0) current else position
+                val shownDuration = duration
+                runOnUiThread { if (request == playRequest.get()) nowView.update(state == "PLAYING", shownPosition, shownDuration) }
                 if (!wasPlaying) continue
 
                 val reached = maxOf(position, playedMillis / 1000)
@@ -520,7 +813,7 @@ class MainActivity : Activity() {
                     return
                 }
                 if (stopped && idleCount >= 3 && !nearEnd) {
-                    status("播放在 ${reached}秒 / ${duration}秒 处停止，不自动切歌")
+                    status("播放在 ${reached}秒 / ${duration}秒 处停止，不自动切歌（状态查询最长中断 ${longestGap} 秒）")
                     return
                 }
             } catch (_: InterruptedException) { return }
@@ -555,6 +848,12 @@ class MainActivity : Activity() {
     }
 
     private fun transport(action: String) {
+        paused = action == "Pause"
+        if (phoneCheck.isChecked) {
+            if (action == "Stop") { stopAll(); status("已停止") }
+            else dsd?.let { if (action == "Pause") it.pause() else it.start() } ?: player?.let { if (action == "Pause") it.pause() else it.start() }
+            return
+        }
         val r=selected ?: run { status("请先搜索音箱"); return }
         if (action == "Stop") playRequest.incrementAndGet()
         io.execute {
@@ -596,11 +895,16 @@ class MainActivity : Activity() {
     }
 
     private fun seekBy(deltaSeconds: Long) {
+        if (phoneCheck.isChecked) {
+            dsd?.let { it.seekTo(it.positionMs + deltaSeconds * 1000); return }
+            player?.let { it.seekTo((it.currentPosition + deltaSeconds.toInt() * 1000).coerceAtLeast(0)) }
+            return
+        }
         val r = selected ?: run { status("请先搜索音箱"); return }
         io.execute {
             try {
                 val response = soap(r, "GetPositionInfo", "<InstanceID>0</InstanceID>")
-                val rel = Regex("<RelTime>(\\d{2}):(\\d{2}):(\\d{2})</RelTime>").find(response)
+                val rel = Regex("<RelTime>(\\d+):(\\d{2}):(\\d{2})</RelTime>").find(response)
                 val current = rel?.let { it.groupValues[1].toLong()*3600 + it.groupValues[2].toLong()*60 + it.groupValues[3].toLong() } ?: currentPositionSeconds
                 val target = (current + deltaSeconds).coerceAtLeast(0)
                 val h = target / 3600; val m = (target % 3600) / 60; val sec = target % 60
@@ -646,7 +950,18 @@ class MainActivity : Activity() {
 
     private fun deactivateMediaSession() { mediaSession?.isActive = false }
 
+    private fun requestBackgroundPermission() {
+        if (askedBattery || android.os.Build.VERSION.SDK_INT < 23) return
+        askedBattery = true
+        val power = getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
+        if (power.isIgnoringBatteryOptimizations(packageName)) return
+        try {
+            startActivity(Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName")))
+        } catch (_: Exception) { status("请在手机设置里允许本应用后台运行") }
+    }
+
     private fun startKeepAlive() {
+        requestBackgroundPermission()
         val intent = Intent(this, PlaybackKeepAliveService::class.java).setAction(PlaybackKeepAliveService.ACTION_START)
         if (android.os.Build.VERSION.SDK_INT >= 26) startForegroundService(intent) else startService(intent)
     }
@@ -688,6 +1003,7 @@ class MainActivity : Activity() {
         return response
     }
     override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
+        if (phoneCheck.isChecked) return super.dispatchKeyEvent(event)
         if (mediaSession?.isActive == true && selected != null && (event.keyCode == android.view.KeyEvent.KEYCODE_VOLUME_UP || event.keyCode == android.view.KeyEvent.KEYCODE_VOLUME_DOWN)) {
             if (event.action == android.view.KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
                 val delta = if (event.keyCode == android.view.KeyEvent.KEYCODE_VOLUME_UP) 2 else -2
@@ -796,7 +1112,7 @@ class MainActivity : Activity() {
                 .filterIsInstance<Inet4Address>().firstOrNull { !it.isLoopbackAddress }?.hostAddress
         } catch (_: Exception) { null }
     }
-    override fun onDestroy() { httpServer?.stopServer(); try { multicastLock?.release() } catch (_:Exception) {}; mediaSession?.release(); io.shutdownNow(); playIo.shutdownNow(); volumeIo.shutdownNow(); super.onDestroy() }
+    override fun onDestroy() { ui.removeCallbacksAndMessages(null); player?.release(); dsd?.release(); httpServer?.stopServer(); try { multicastLock?.release() } catch (_:Exception) {}; mediaSession?.release(); io.shutdownNow(); playIo.shutdownNow(); volumeIo.shutdownNow(); super.onDestroy() }
 }
 
 private class LocalAudioServer(private val context: Context, private val uri: Uri, private val mimeType: String, private val slice: WavSlice? = null, private val dsf: DsfStream? = null) {
