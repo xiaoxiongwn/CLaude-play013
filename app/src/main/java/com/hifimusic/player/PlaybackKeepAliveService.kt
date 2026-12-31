@@ -15,6 +15,23 @@ import android.net.wifi.WifiManager
 class PlaybackKeepAliveService : Service() {
     private var cpuLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
+    private var silence: android.media.AudioTrack? = null
+
+    /** 循环播放无声音频：部分系统（如华为）会冻结没有在出声的应用。 */
+    private fun startSilence() {
+        if (silence != null) return
+        try {
+            val frames = 8000
+            @Suppress("DEPRECATION")
+            val track = android.media.AudioTrack(android.media.AudioManager.STREAM_MUSIC, 8000,
+                android.media.AudioFormat.CHANNEL_OUT_MONO, android.media.AudioFormat.ENCODING_PCM_16BIT,
+                frames * 2, android.media.AudioTrack.MODE_STATIC)
+            track.write(ShortArray(frames), 0, frames)
+            track.setLoopPoints(0, frames, -1)
+            track.play()
+            silence = track
+        } catch (_: Exception) { }
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -27,6 +44,7 @@ class PlaybackKeepAliveService : Service() {
             else -> {
                 startForeground(NOTIFICATION_ID, notification())
                 acquireLocks()
+                startSilence()
             }
         }
         return START_STICKY
@@ -45,6 +63,8 @@ class PlaybackKeepAliveService : Service() {
     }
 
     private fun releaseLocks() {
+        try { silence?.release() } catch (_: Exception) {}
+        silence = null
         try { if (cpuLock?.isHeld == true) cpuLock?.release() } catch (_: Exception) {}
         try { if (wifiLock?.isHeld == true) wifiLock?.release() } catch (_: Exception) {}
         cpuLock = null; wifiLock = null

@@ -115,14 +115,14 @@ class MainActivity : Activity() {
     private fun buildUi() {
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(24, 30, 24, 24); setBackgroundColor(Color.rgb(10,12,16)) }
         fun label(s: String, size: Float, color: Int, bold: Boolean = false) = TextView(this).apply { text=s; textSize=size; setTextColor(color); if (bold) setTypeface(null, 1) }
-        root.addView(label("H I F I   M U S I C  v0.13.0", 12f, Color.rgb(115,190,165), true))
+        root.addView(label("H I F I   M U S I C  v0.13.2", 12f, Color.rgb(115,190,165), true))
         fun row(vararg views: android.view.View) = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             views.forEach { addView(it, LinearLayout.LayoutParams(0, -2, 1f)) }
         }
         deviceSpinner = Spinner(this).apply { setBackgroundColor(Color.rgb(30,34,40)) }
         root.addView(LinearLayout(this).apply {
-            addView(actionButton("搜索音箱") { discover() })
+            addView(actionButton("搜索音箱") { discover() }, LinearLayout.LayoutParams(-2, -2))
             addView(deviceSpinner, LinearLayout.LayoutParams(0, -1, 1f))
         })
         phoneCheck = android.widget.CheckBox(this).apply {
@@ -667,7 +667,17 @@ class MainActivity : Activity() {
                     deviceSpinner.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, if (names.isEmpty()) listOf("未发现播放设备") else names)
                     deviceSpinner.onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
                         override fun onNothingSelected(parent: android.widget.AdapterView<*>?) {}
-                        override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: android.view.View?, position: Int, id: Long) { selected = renderers.getOrNull(position) }
+                        override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: android.view.View?, position: Int, id: Long) {
+                            val chosen = renderers.getOrNull(position)
+                            val previous = selected
+                            selected = chosen
+                            // 换音箱时让原来那台停下
+                            if (previous != null && chosen != null && previous !== chosen && !phoneCheck.isChecked) {
+                                playRequest.incrementAndGet(); paused = false
+                                io.execute { try { soap(previous, "Stop", "<InstanceID>0</InstanceID>") } catch (_: Exception) {} }
+                                status("已切换到 ${chosen.name}，按 ▶ 开始播放")
+                            }
+                        }
                     }
                     selected = renderers.firstOrNull()
                 }
